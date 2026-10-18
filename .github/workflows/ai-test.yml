@@ -1,0 +1,97 @@
+# ai ci setup が作成（GitHub の自動テスト）。main への push のたびに、まっさらな Linux で .ai/test のコマンドを順に実行する
+# 結果: GitHub の Actions → ai-test → 実行を開く → Summary に、コマンドごとの成否と秒数。ai ci・ai board でも見られる
+# 秘密の値はここに書かない（テストは本物のサービスに通信しない決まり。.env*.example があれば、それを写して使う）
+name: ai-test
+on:
+  push:
+    branches: [main, master]
+    paths-ignore: ['docs/**', '**/*.md', '.ai/reviews/**']
+  workflow_dispatch:
+concurrency:
+  group: ai-test-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 取り出し
+        uses: actions/checkout@v4
+      - name: Node.js の準備
+        if: hashFiles('package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ${{ hashFiles('.nvmrc') != '' && '.nvmrc' || '' }}
+          node-version: ${{ hashFiles('.nvmrc') == '' && 'lts/*' || '' }}
+          cache: ${{ hashFiles('package-lock.json') != '' && 'npm' || '' }}
+      - name: Python の準備
+        if: hashFiles('requirements.txt', 'pyproject.toml') != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: ${{ hashFiles('.python-version') != '' && '.python-version' || '' }}
+          python-version: ${{ hashFiles('.python-version') == '' && '3.12' || '' }}
+      - name: Java の準備
+        if: hashFiles('pom.xml', 'build.gradle', 'build.gradle.kts') != ''
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: ${{ hashFiles('pom.xml') != '' && 'maven' || 'gradle' }}
+      - name: Playwright のブラウザのキャッシュ
+        if: hashFiles('package.json') != ''
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json', 'pnpm-lock.yaml', 'yarn.lock') }}
+      - name: 依存パッケージ
+        shell: bash
+        run: |
+          set -e
+          if [ -f package.json ]; then
+            if [ -f pnpm-lock.yaml ]; then corepack enable; pnpm install --frozen-lockfile
+            elif [ -f yarn.lock ]; then corepack enable; yarn install --immutable || yarn install --frozen-lockfile
+            elif [ -f package-lock.json ]; then npm ci
+            else npm install; fi
+            if [ -d node_modules/@playwright/test ] || [ -d node_modules/playwright ]; then npx playwright install --with-deps; fi
+          fi
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          if [ -f requirements-dev.txt ]; then pip install -r requirements-dev.txt; fi
+          if [ -f pyproject.toml ] && [ ! -f requirements.txt ]; then pip install -e '.[dev]' || pip install -e .; fi
+          # 環境ファイル: Git に入っている見本（.env.test.example など）を写す（秘密の値は使わない）
+          for f in $(git ls-files ':(glob)**/.env*.example' ':(glob)**/.env*.sample'); do t="${f%.*}"; [ -f "$t" ] || cp "$f" "$t"; done
+      - name: テスト（.ai/test）
+        shell: bash
+        run: |
+          set +e
+          : > "$RUNNER_TEMP/ai-test.tsv"
+          if [ ! -f .ai/test ]; then
+            echo "::warning::.ai/test がありません（テストのコマンドを1行に1つ書くと、ここで実行します）"
+            echo "## ai-test: .ai/test がないため、テストは実行していません" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          fail=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            cmd="$(printf '%s' "$line" | sed 's/\r$//')"
+            case "$cmd" in ''|'#'*) continue;; esac
+            echo "::group::$cmd"
+            start=$(date +%s)
+            bash -c "$cmd" < /dev/null   # テストが標準入力を読んで、残りの行を食べないように
+            code=$?
+            end=$(date +%s)
+            echo "::endgroup::"
+            printf '%s\t%s\t%s\n' "$code" "$((end - start))" "$cmd" >> "$RUNNER_TEMP/ai-test.tsv"
+            if [ "$code" -ne 0 ]; then fail=1; echo "::error::失敗（終了コード $code）: $cmd"; fi
+          done < .ai/test
+          {
+            echo "## ai-test の結果"
+            echo ""
+            echo "| 結果 | 秒 | コマンド |"
+            echo "|---|---:|---|"
+            while IFS=$'\t' read -r code sec cmd; do
+              if [ "$code" = "0" ]; then r="成功"; else r="**失敗**（$code）"; fi
+              echo "| $r | $sec | \`$cmd\` |"
+            done < "$RUNNER_TEMP/ai-test.tsv"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $fail
